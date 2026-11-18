@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Plus, RotateCcw, History, Sparkles, LogOut, UserPlus, Briefcase, X, Key, Cloud, Shield } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Plus, RotateCcw, History, Sparkles, LogOut, UserPlus, Briefcase, X, Key, Cloud, Shield, RefreshCw, Check } from 'lucide-react';
 import { Player, GameState, RoundScores } from './types';
 import { GameSetup } from './components/GameSetup';
 import { PlayerCard } from './components/PlayerCard';
@@ -16,6 +16,12 @@ import { MeetingKeyModal } from './components/MeetingKeyModal';
 import { CloudSyncModal } from './components/CloudSyncModal';
 import { testFirestoreConnection } from './firebase';
 import { UserAccount, getStoredSession, ensureDefaultAdminExists } from './services/authService';
+import {
+  normalizeGameScores,
+  publishMeetingKey,
+  subscribeToMeetingKey,
+  syncSessionToCloud,
+} from './services/cloudSyncService';
 
 // Helper to generate unique ID
 const generateId = () => Math.random().toString(36).substr(2, 9);
@@ -89,6 +95,28 @@ const App: React.FC = () => {
 
   // Editing state
   const [editingRound, setEditingRound] = useState<EditingRoundState | null>(null);
+  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+
+  // Refs for real-time sync loop prevention
+  const activeGameRef = useRef<GameState | null>(activeGame);
+  activeGameRef.current = activeGame;
+  const lastRemoteSyncIdRef = useRef<string | null>(null);
+  const lastPushedSyncIdRef = useRef<string | null>(null);
+
+  const getGameContentSignature = (g: GameState) =>
+    JSON.stringify({
+      id: g.id,
+      gameName: g.gameName,
+      rounds: g.rounds,
+      meetingKey: g.meetingKey || '',
+      roundDates: g.roundDates || [],
+      players: g.players.map(p => ({
+        id: p.id,
+        name: p.name,
+        totalScore: p.totalScore,
+        history: p.history,
+      })),
+    });
 
   // --- Effects ---
   useEffect(() => {
@@ -106,6 +134,8 @@ const App: React.FC = () => {
   useEffect(() => {
     if (participatingPlayerIds.length > 0) {
       localStorage.setItem(PARTICIPATION_KEY, JSON.stringify(participatingPlayerIds));
+    } else {
+      localStorage.removeItem(PARTICIPATION_KEY);
     }
   }, [participatingPlayerIds]);
 
@@ -122,6 +152,101 @@ const App: React.FC = () => {
     }
   }, [activeGame]);
 
+  // Auto-push local activeGame mutations to Meeting Key and/or Cloud
+  useEffect(() => {
+    if (!activeGame) {
+      setSyncStatus('idle');
+      return;
+    }
+
+    const syncId = activeGame.lastSyncId;
+    if (!syncId) return;
+    if (syncId === lastRemoteSyncIdRef.current) return;
+    if (syncId === lastPushedSyncIdRef.current) return;
+    if (!activeGame.meetingKey && !currentUser) return;
+
+    lastPushedSyncIdRef.current = syncId;
+    setSyncStatus('syncing');
+
+    const runSync = async () => {
+      try {
+        const tasks: Promise<unknown>[] = [];
+        if (activeGame.meetingKey) {
+          tasks.push(publishMeetingKey(activeGame.meetingKey, activeGame, currentUser?.username));
+        }
+        if (currentUser) {
+          tasks.push(syncSessionToCloud(currentUser.username, activeGame));
+        }
+        await Promise.all(tasks);
+        if (activeGameRef.current?.lastSyncId === syncId) {
+          setSyncStatus('synced');
+        }
+      } catch (err) {
+        console.error('Auto-sync failed:', err);
+        if (activeGameRef.current?.lastSyncId === syncId) {
+          setSyncStatus('error');
+        }
+      }
+    };
+
+    runSync();
+  }, [activeGame, currentUser]);
+
+  // Real-time listener when activeGame has a meetingKey
+  useEffect(() => {
+    const key = activeGame?.meetingKey;
+    if (!key) return;
+
+    const unsubscribe = subscribeToMeetingKey(
+      key,
+      (remoteGame) => {
+        const local = activeGameRef.current;
+        if (!local) return;
+
+        // Skip echo of our own just-pushed mutation
+        if (remoteGame.lastSyncId && remoteGame.lastSyncId === lastPushedSyncIdRef.current) {
+          return;
+        }
+
+        const normalized = normalizeGameScores({
+          ...remoteGame,
+          isActive: true,
+        });
+
+        // Skip if content is identical to what we already show
+        if (getGameContentSignature(normalized) === getGameContentSignature(local)) {
+          return;
+        }
+
+        // Ignore strictly older snapshots
+        const remoteTime = normalized.updatedAt ? new Date(normalized.updatedAt).getTime() : 0;
+        const localTime = local.updatedAt ? new Date(local.updatedAt).getTime() : 0;
+        if (localTime > 0 && remoteTime > 0 && remoteTime < localTime) {
+          return;
+        }
+
+        const prevPlayerIds = new Set(local.players.map(p => p.id));
+        const newlyAddedIds = normalized.players
+          .filter(p => !prevPlayerIds.has(p.id))
+          .map(p => p.id);
+
+        if (newlyAddedIds.length > 0) {
+          setParticipatingPlayerIds(prev => Array.from(new Set([...prev, ...newlyAddedIds])));
+        }
+
+        lastRemoteSyncIdRef.current = normalized.lastSyncId || normalized.updatedAt || null;
+        setActiveGame(normalized);
+        setSyncStatus('synced');
+      },
+      (err) => {
+        console.error('Meeting key subscription error:', err);
+        setSyncStatus('error');
+      }
+    );
+
+    return () => unsubscribe();
+  }, [activeGame?.meetingKey]);
+
   // Boot: Test Firestore & bootstrap default admin
   useEffect(() => {
     testFirestoreConnection();
@@ -130,32 +255,60 @@ const App: React.FC = () => {
 
   // --- Handlers for Key and Cloud ---
   const handleLoadMeetingByKey = (loadedGame: GameState) => {
-    if (activeGame && activeGame.rounds > 0) {
+    const normalized = normalizeGameScores({
+      ...loadedGame,
+      isActive: true,
+    });
+
+    if (activeGame && activeGame.rounds > 0 && activeGame.id !== normalized.id) {
       if (!window.confirm("Đang có phiên họp dở trên máy. Bạn có muốn lưu lại phiên này và nạp phiên từ Key không?")) {
         return;
       }
       const savedCurrent = { ...activeGame, isActive: false, date: new Date().toISOString() };
-      setHistory(prev => [savedCurrent, ...prev]);
+      setHistory(prev => [savedCurrent, ...prev.filter(g => g.id !== savedCurrent.id && g.id !== normalized.id)]);
+    } else {
+      setHistory(prev => prev.filter(g => g.id !== normalized.id));
     }
-    setActiveGame(loadedGame);
+
+    lastRemoteSyncIdRef.current = normalized.lastSyncId || normalized.updatedAt || null;
+    setParticipatingPlayerIds(normalized.players.map(p => p.id));
+    setActiveGame(normalized);
+    setSyncStatus('synced');
     setView('GAME');
   };
 
   const handleUpdateActiveGameKey = (key: string) => {
     if (activeGame) {
-      setActiveGame({ ...activeGame, meetingKey: key });
+      const now = new Date().toISOString();
+      setActiveGame({
+        ...activeGame,
+        meetingKey: key,
+        updatedAt: now,
+        lastSyncId: generateId(),
+      });
     }
   };
 
   const handleRestoreFromCloud = (game: GameState) => {
-    if (activeGame && activeGame.rounds > 0) {
+    const normalized = normalizeGameScores({
+      ...game,
+      isActive: true,
+    });
+
+    if (activeGame && activeGame.rounds > 0 && activeGame.id !== normalized.id) {
       if (!window.confirm("Đang có phiên họp dở trên máy. Bạn có muốn lưu lại phiên này và nạp phiên từ kho đám mây không?")) {
         return;
       }
       const savedCurrent = { ...activeGame, isActive: false, date: new Date().toISOString() };
-      setHistory(prev => [savedCurrent, ...prev]);
+      setHistory(prev => [savedCurrent, ...prev.filter(g => g.id !== savedCurrent.id && g.id !== normalized.id)]);
+    } else {
+      setHistory(prev => prev.filter(g => g.id !== normalized.id));
     }
-    setActiveGame(game);
+
+    lastRemoteSyncIdRef.current = normalized.lastSyncId || normalized.updatedAt || null;
+    setParticipatingPlayerIds(normalized.players.map(p => p.id));
+    setActiveGame(normalized);
+    setSyncStatus('synced');
     setView('GAME');
   };
 
@@ -172,6 +325,7 @@ const App: React.FC = () => {
     // Random meeting names
     const funNames = ["Họp Giao Ban", "Daily Standup", "Chém Gió Hội", "Brainstorm Căng Não", "Tổng Kết Tuần", "Họp Chiến Lược", "Trà Chiều & Deadline"];
     const randomName = funNames[Math.floor(Math.random() * funNames.length)];
+    const now = new Date().toISOString();
 
     const newGame: GameState = {
       id: generateId(),
@@ -179,10 +333,13 @@ const App: React.FC = () => {
       rounds: 0,
       gameName: randomName,
       isActive: true,
-      date: new Date().toISOString(),
+      date: now,
+      updatedAt: now,
+      lastSyncId: generateId(),
       roundDates: []
     };
     
+    setParticipatingPlayerIds(newPlayers.map(p => p.id));
     setActiveGame(newGame);
     setView('GAME');
   };
@@ -190,8 +347,28 @@ const App: React.FC = () => {
   const handleFinishGame = () => {
     if (window.confirm('Tan họp rồi hả? Lưu biên bản nhé?')) {
       if (activeGame) {
-        const finishedGame = { ...activeGame, isActive: false, date: new Date().toISOString() };
-        setHistory(prev => [finishedGame, ...prev]);
+        const now = new Date().toISOString();
+        const finishedGame = normalizeGameScores({
+          ...activeGame,
+          isActive: false,
+          date: now,
+          updatedAt: now,
+          lastSyncId: generateId(),
+        });
+
+        // Push final archived state to Cloud / Meeting Key if applicable
+        if (finishedGame.meetingKey) {
+          publishMeetingKey(finishedGame.meetingKey, finishedGame, currentUser?.username).catch(err =>
+            console.error('Failed to publish finished game to meeting key:', err)
+          );
+        }
+        if (currentUser) {
+          syncSessionToCloud(currentUser.username, finishedGame).catch(err =>
+            console.error('Failed to sync finished game to cloud:', err)
+          );
+        }
+
+        setHistory(prev => [finishedGame, ...prev.filter(g => g.id !== finishedGame.id)]);
         setActiveGame(null);
         setView('HOME');
       }
@@ -199,32 +376,41 @@ const App: React.FC = () => {
   };
 
   const handleRestoreGame = (game: GameState) => {
+    const normalized = normalizeGameScores({
+      ...game,
+      isActive: true,
+      date: new Date().toISOString(),
+    });
+
     if (activeGame) {
       if (!window.confirm("Đang có cuộc họp dở dang. Bạn có muốn lưu lại và chuyển sang cuộc họp cũ không?")) {
         return;
       }
       const savedCurrent = { ...activeGame, isActive: false, date: new Date().toISOString() };
-      setHistory(prev => [savedCurrent, ...prev.filter(g => g.id !== game.id)]);
+      setHistory(prev => [savedCurrent, ...prev.filter(g => g.id !== savedCurrent.id && g.id !== normalized.id)]);
     } else {
-      setHistory(prev => prev.filter(g => g.id !== game.id));
+      setHistory(prev => prev.filter(g => g.id !== normalized.id));
     }
 
-    setActiveGame({
-      ...game,
-      isActive: true,
-      date: new Date().toISOString()
-    });
+    lastRemoteSyncIdRef.current = normalized.lastSyncId || normalized.updatedAt || null;
+    setParticipatingPlayerIds(normalized.players.map(p => p.id));
+    setActiveGame(normalized);
     setView('GAME');
   };
 
   const handleAddPlayer = (name: string) => {
     if (!activeGame) return;
-    
+
+    const newPlayerId = generateId();
+    const now = new Date().toISOString();
+
+    setParticipatingPlayerIds(prev => (prev.includes(newPlayerId) ? prev : [...prev, newPlayerId]));
+
     setActiveGame(prev => {
         if (!prev) return null;
         
         const newPlayer: Player = {
-            id: generateId(),
+            id: newPlayerId,
             name: name,
             totalScore: 0,
             history: new Array(prev.rounds).fill(0) // Fill past rounds with 0
@@ -232,18 +418,23 @@ const App: React.FC = () => {
 
         return {
             ...prev,
-            players: [...prev.players, newPlayer]
+            players: [...prev.players, newPlayer],
+            updatedAt: now,
+            lastSyncId: generateId(),
         };
     });
   };
 
   const handleDeletePlayer = (playerId: string) => {
     if (!activeGame) return;
+    const now = new Date().toISOString();
     setActiveGame(prev => {
       if (!prev) return null;
       return {
         ...prev,
-        players: prev.players.filter(p => p.id !== playerId)
+        players: prev.players.filter(p => p.id !== playerId),
+        updatedAt: now,
+        lastSyncId: generateId(),
       };
     });
     setParticipatingPlayerIds(prev => prev.filter(id => id !== playerId));
@@ -253,6 +444,7 @@ const App: React.FC = () => {
     if (!activeGame) return;
     const fromPlayer = activeGame.players.find(p => p.id === fromPlayerId);
     if (!fromPlayer) return;
+    const now = new Date().toISOString();
 
     setActiveGame(prev => {
       if (!prev) return null;
@@ -262,7 +454,7 @@ const App: React.FC = () => {
           return {
             ...p,
             history: newHistory,
-            totalScore: p.totalScore + fromPlayer.totalScore
+            totalScore: newHistory.reduce((sum, val) => sum + (Number(val) || 0), 0)
           };
         }
         return p;
@@ -270,7 +462,9 @@ const App: React.FC = () => {
 
       return {
         ...prev,
-        players: updatedPlayers
+        players: updatedPlayers,
+        updatedAt: now,
+        lastSyncId: generateId(),
       };
     });
     setParticipatingPlayerIds(prev => prev.filter(id => id !== fromPlayerId));
@@ -278,12 +472,17 @@ const App: React.FC = () => {
 
   // Generic helper to update a specific game's rounds
   const updateGameRound = (game: GameState, roundIndex: number, newScores: RoundScores): GameState => {
+      const now = new Date().toISOString();
       const updatedPlayers = game.players.map(player => {
           const newHistory = [...player.history];
+          // Ensure history length covers roundIndex
+          while (newHistory.length <= roundIndex) {
+            newHistory.push(0);
+          }
           // Update the specific round
           newHistory[roundIndex] = newScores[player.id] || 0;
           // Recalculate total score
-          const newTotal = newHistory.reduce((sum, score) => sum + score, 0);
+          const newTotal = newHistory.reduce((sum, score) => sum + (Number(score) || 0), 0);
           
           return {
               ...player,
@@ -291,7 +490,12 @@ const App: React.FC = () => {
               totalScore: newTotal
           };
       });
-      return { ...game, players: updatedPlayers };
+      return {
+        ...game,
+        players: updatedPlayers,
+        updatedAt: now,
+        lastSyncId: generateId(),
+      };
   };
 
   const handleSaveRound = async (scores: RoundScores) => {
@@ -300,13 +504,24 @@ const App: React.FC = () => {
           const { gameId, roundIndex } = editingRound;
           
           if (activeGame && activeGame.id === gameId) {
-              // Update Active Game
+              // Update Active Game (auto-sync effect will push to key/cloud)
               setActiveGame(prev => prev ? updateGameRound(prev, roundIndex, scores) : null);
           } else {
-              // Update History
+              // Update History & sync updated history item if applicable
               setHistory(prev => prev.map(g => {
                   if (g.id === gameId) {
-                      return updateGameRound(g, roundIndex, scores);
+                      const updated = updateGameRound(g, roundIndex, scores);
+                      if (updated.meetingKey) {
+                        publishMeetingKey(updated.meetingKey, updated, currentUser?.username).catch(err =>
+                          console.error('Failed to sync edited history round to key:', err)
+                        );
+                      }
+                      if (currentUser) {
+                        syncSessionToCloud(currentUser.username, updated).catch(err =>
+                          console.error('Failed to sync edited history round to cloud:', err)
+                        );
+                      }
+                      return updated;
                   }
                   return g;
               }));
@@ -325,10 +540,12 @@ const App: React.FC = () => {
         if (!prev) return null;
         const updatedPlayers = prev.players.map(player => {
           const score = scores[player.id] || 0;
+          const newHistory = [...player.history, score];
+          const newTotal = newHistory.reduce((sum, val) => sum + (Number(val) || 0), 0);
           return {
             ...player,
-            history: [...player.history, score],
-            totalScore: player.totalScore + score
+            history: newHistory,
+            totalScore: newTotal
           };
         });
 
@@ -336,7 +553,9 @@ const App: React.FC = () => {
           ...prev,
           players: updatedPlayers,
           rounds: prev.rounds + 1,
-          roundDates: [...(prev.roundDates || []), now]
+          roundDates: [...(prev.roundDates || []), now],
+          updatedAt: now,
+          lastSyncId: generateId(),
         };
       });
       setIsInputModalOpen(false);
@@ -354,16 +573,18 @@ const App: React.FC = () => {
 
   const deleteLastRound = () => {
       if (!activeGame || activeGame.rounds === 0) return;
+      const now = new Date().toISOString();
       
       setActiveGame(prev => {
           if (!prev) return null;
           const updatedPlayers = prev.players.map(player => {
               const newHistory = [...player.history];
-              const removedScore = newHistory.pop() || 0;
+              newHistory.pop();
+              const newTotal = newHistory.reduce((sum, val) => sum + (Number(val) || 0), 0);
               return {
                   ...player,
                   history: newHistory,
-                  totalScore: player.totalScore - removedScore
+                  totalScore: newTotal
               };
           });
           
@@ -374,7 +595,9 @@ const App: React.FC = () => {
               ...prev,
               players: updatedPlayers,
               rounds: prev.rounds - 1,
-              roundDates: newRoundDates
+              roundDates: newRoundDates,
+              updatedAt: now,
+              lastSyncId: generateId(),
           };
       });
       setIsHistoryDrawerOpen(false);
@@ -529,11 +752,23 @@ const App: React.FC = () => {
                 <Briefcase className="w-4 h-4 sm:w-5 sm:h-5 text-sky-500 shrink-0" />
                 <span className="truncate">{activeGame.gameName}</span>
             </h1>
-            <div className="flex items-center gap-2 text-xs font-bold text-slate-400 uppercase tracking-wider ml-5 sm:ml-6 mt-0.5">
+            <div className="flex items-center gap-1.5 sm:gap-2 text-xs font-bold text-slate-400 uppercase tracking-wider ml-5 sm:ml-6 mt-0.5 flex-wrap">
               <span>Phiên {activeGame.rounds}</span>
               {activeGame.meetingKey && (
-                <span className="text-[10px] bg-amber-100 text-amber-800 font-mono px-1.5 py-0.2 rounded-md font-black">
+                <span className="text-[10px] bg-amber-100 text-amber-800 font-mono px-1.5 py-0.2 rounded-md font-black inline-flex items-center gap-1">
                   Key: {activeGame.meetingKey}
+                  {syncStatus === 'syncing' && <RefreshCw className="w-2.5 h-2.5 animate-spin text-amber-700" />}
+                  {syncStatus === 'synced' && <Check className="w-2.5 h-2.5 text-emerald-600 stroke-[3]" />}
+                </span>
+              )}
+              {!activeGame.meetingKey && currentUser && syncStatus !== 'idle' && (
+                <span className="text-[10px] bg-sky-100 text-sky-700 px-1.5 py-0.2 rounded-md font-black inline-flex items-center gap-1">
+                  {syncStatus === 'syncing' ? (
+                    <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                  ) : syncStatus === 'synced' ? (
+                    <Check className="w-2.5 h-2.5 text-emerald-600 stroke-[3]" />
+                  ) : null}
+                  Cloud
                 </span>
               )}
             </div>

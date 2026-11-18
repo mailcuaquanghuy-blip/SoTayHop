@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { X, Cloud, UploadCloud, DownloadCloud, Trash2, CheckCircle2, AlertCircle, RefreshCw, FolderLock, Play } from 'lucide-react';
 import { GameState } from '../types';
 import { UserAccount } from '../services/authService';
@@ -6,7 +6,6 @@ import {
   syncMultipleSessionsToCloud,
   getUserCloudSessions,
   deleteUserCloudSession,
-  syncSessionToCloud,
 } from '../services/cloudSyncService';
 
 interface CloudSyncModalProps {
@@ -33,6 +32,20 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+
+  const uniqueLocalGames = useMemo(() => {
+    const map = new Map<string, GameState>();
+    if (activeGame) {
+      map.set(activeGame.id || '__active__', activeGame);
+    }
+    localHistory.forEach((h, idx) => {
+      const key = h.id || `__hist_${idx}`;
+      if (!map.has(key)) {
+        map.set(key, h);
+      }
+    });
+    return Array.from(map.values());
+  }, [activeGame, localHistory]);
 
   const fetchCloudSessions = async () => {
     if (!currentUser) return;
@@ -101,18 +114,14 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     setError(null);
     setSuccess(null);
 
-    const allLocal: GameState[] = [];
-    if (activeGame) allLocal.push(activeGame);
-    localHistory.forEach(h => allLocal.push(h));
-
-    if (allLocal.length === 0) {
+    if (uniqueLocalGames.length === 0) {
       setError('Hiện tại trên máy chưa có phiên họp nào để tải lên.');
       setSyncing(false);
       return;
     }
 
     try {
-      const count = await syncMultipleSessionsToCloud(currentUser.username, allLocal);
+      const count = await syncMultipleSessionsToCloud(currentUser.username, uniqueLocalGames);
       setSuccess(`Đã sao lưu ${count} phiên lên kho đám mây riêng của ${currentUser.username}!`);
       await fetchCloudSessions();
     } catch (err: any) {
@@ -182,7 +191,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
             <div>
               <h4 className="font-black text-xs sm:text-sm">Đồng Bộ Phiên Từ Máy Lên Mây</h4>
               <p className="text-[11px] text-sky-100 font-semibold">
-                Hiện có {localHistory.length + (activeGame ? 1 : 0)} phiên trên máy này
+                Hiện có {uniqueLocalGames.length} phiên trên máy này
               </p>
             </div>
             <button

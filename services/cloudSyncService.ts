@@ -1,4 +1,4 @@
-import { doc, getDoc, setDoc, getDocs, collection, deleteDoc } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, setDoc, getDocs, collection, deleteDoc, onSnapshot } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { GameState } from '../types';
 
@@ -13,6 +13,24 @@ export function cleanKey(key: string): string {
   return key.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
 }
 
+// Ensure every player's totalScore matches their round history sum
+export function normalizeGameScores(game: GameState): GameState {
+  if (!game || !Array.isArray(game.players)) return game;
+  const normalizedPlayers = game.players.map(p => {
+    const history = Array.isArray(p.history) ? p.history : [];
+    const computedTotal = history.reduce((sum, val) => sum + (Number(val) || 0), 0);
+    return {
+      ...p,
+      history,
+      totalScore: computedTotal,
+    };
+  });
+  return {
+    ...game,
+    players: normalizedPlayers,
+  };
+}
+
 /**
  * 1. CLOUD STORAGE PER ACCOUNT:
  * Saves a game to the user's isolated private repository:
@@ -23,15 +41,21 @@ export async function syncSessionToCloud(username: string, game: GameState): Pro
   const cleanUsername = username.trim().toLowerCase();
   const path = `user_data/${cleanUsername}/sessions/${sessionId}`;
 
+  const normalizedGame = normalizeGameScores({
+    ...game,
+    id: sessionId,
+    updatedAt: game.updatedAt || new Date().toISOString(),
+  });
+
   const payload = {
     id: sessionId,
     ownerUsername: cleanUsername,
-    gameName: game.gameName || 'Phiên họp',
-    meetingKey: game.meetingKey || '',
-    rounds: game.rounds || 0,
-    playersCount: game.players?.length || 0,
-    gameStateJson: JSON.stringify(game),
-    updatedAt: new Date().toISOString(),
+    gameName: normalizedGame.gameName || 'Phiên họp',
+    meetingKey: normalizedGame.meetingKey || '',
+    rounds: normalizedGame.rounds || 0,
+    playersCount: normalizedGame.players?.length || 0,
+    gameStateJson: JSON.stringify(normalizedGame),
+    updatedAt: normalizedGame.updatedAt,
   };
 
   try {
@@ -69,7 +93,7 @@ export async function getUserCloudSessions(username: string): Promise<GameState[
       const data = d.data();
       if (data.gameStateJson) {
         try {
-          const parsed = JSON.parse(data.gameStateJson);
+          const parsed = normalizeGameScores(JSON.parse(data.gameStateJson));
           games.push(parsed);
         } catch {
           // ignore corrupted json
@@ -78,8 +102,8 @@ export async function getUserCloudSessions(username: string): Promise<GameState[
     });
     // Sort by latest update or date
     games.sort((a, b) => {
-      const timeA = new Date(a.date || 0).getTime();
-      const timeB = new Date(b.date || 0).getTime();
+      const timeA = new Date(a.updatedAt || a.date || 0).getTime();
+      const timeB = new Date(b.updatedAt || b.date || 0).getTime();
       return timeB - timeA;
     });
     return games;
@@ -113,15 +137,21 @@ export async function publishMeetingKey(meetingKey: string, game: GameState, own
     throw new Error('Key cuộc họp phải có ít nhất 4 ký tự.');
   }
 
-  const updatedGame = { ...game, meetingKey: key };
+  const now = game.updatedAt || new Date().toISOString();
+  const updatedGame = normalizeGameScores({
+    ...game,
+    meetingKey: key,
+    updatedAt: now,
+  });
+
   const path = `meeting_keys/${key}`;
   const payload = {
     meetingKey: key,
-    gameName: game.gameName || 'Phiên họp',
+    gameName: updatedGame.gameName || 'Phiên họp',
     ownerUsername: ownerUsername || 'guest',
-    rounds: game.rounds || 0,
+    rounds: updatedGame.rounds || 0,
     gameStateJson: JSON.stringify(updatedGame),
-    updatedAt: new Date().toISOString(),
+    updatedAt: now,
   };
 
   try {
@@ -134,7 +164,7 @@ export async function publishMeetingKey(meetingKey: string, game: GameState, own
 }
 
 /**
- * Look up and download a meeting session using its key from any device
+ * Look up and download the latest meeting session using its key from any device
  */
 export async function loadMeetingByKey(meetingKey: string): Promise<GameState> {
   const key = cleanKey(meetingKey);
@@ -143,9 +173,15 @@ export async function loadMeetingByKey(meetingKey: string): Promise<GameState> {
   }
 
   const path = `meeting_keys/${key}`;
+  const docRef = doc(db, 'meeting_keys', key);
   let snap;
   try {
-    snap = await getDoc(doc(db, 'meeting_keys', key));
+    // Prefer fresh server fetch to avoid stale cache when joining via key
+    try {
+      snap = await getDocFromServer(docRef);
+    } catch {
+      snap = await getDoc(docRef);
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, path);
     throw err;
@@ -161,9 +197,60 @@ export async function loadMeetingByKey(meetingKey: string): Promise<GameState> {
   }
 
   try {
-    const game: GameState = JSON.parse(data.gameStateJson);
-    return game;
+    const game: GameState = normalizeGameScores(JSON.parse(data.gameStateJson));
+    return {
+      ...game,
+      meetingKey: key,
+      updatedAt: data.updatedAt || game.updatedAt,
+    };
   } catch {
     throw new Error('Không thể phân tích dữ liệu cuộc họp.');
   }
+}
+
+/**
+ * Subscribe to real-time updates for a shared meeting key
+ */
+export function subscribeToMeetingKey(
+  meetingKey: string,
+  onUpdate: (game: GameState) => void,
+  onError?: (error: Error) => void
+): () => void {
+  const key = cleanKey(meetingKey);
+  if (!key) return () => {};
+
+  const path = `meeting_keys/${key}`;
+  const docRef = doc(db, 'meeting_keys', key);
+
+  return onSnapshot(
+    docRef,
+    (snapshot) => {
+      // Skip purely local optimistic echoes
+      if (snapshot.metadata.hasPendingWrites) return;
+      if (!snapshot.exists()) return;
+
+      const data = snapshot.data();
+      if (!data?.gameStateJson) return;
+
+      try {
+        const parsed = normalizeGameScores(JSON.parse(data.gameStateJson));
+        onUpdate({
+          ...parsed,
+          meetingKey: key,
+          updatedAt: data.updatedAt || parsed.updatedAt,
+        });
+      } catch (e) {
+        console.error('Failed to parse real-time meeting update', e);
+      }
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrappedErr) {
+        if (onError && wrappedErr instanceof Error) {
+          onError(wrappedErr);
+        }
+      }
+    }
+  );
 }

@@ -131,11 +131,16 @@ export const RoundInputModal: React.FC<RoundInputModalProps> = ({
     setLoserPoints(newLoserPoints);
   };
 
+  const participatingPlayers = players.filter(p => participatingPlayerIds.includes(p.id));
+  const currentWinner = participatingPlayers.find(p => p.id === selectedWinnerId);
+
   const calculateWinnerTotal = () => {
+    if (!selectedWinnerId) return 0;
     let total = 0;
-    Object.values(loserPoints).forEach(val => {
-      const num = parseInt(val as string, 10);
-      if (!isNaN(num)) total += num;
+    participatingPlayers.forEach(p => {
+      if (p.id === selectedWinnerId) return;
+      const num = parseInt(loserPoints[p.id] || '0', 10);
+      if (!isNaN(num) && num > 0) total += num;
     });
     return total;
   };
@@ -154,15 +159,12 @@ export const RoundInputModal: React.FC<RoundInputModalProps> = ({
 
   const calculateFreeTotal = () => {
     let total = 0;
-    Object.values(freeInputs).forEach(val => {
-      const num = parseInt(val as string, 10);
+    participatingPlayers.forEach(p => {
+      const num = parseInt(freeInputs[p.id] || '0', 10);
       if (!isNaN(num)) total += num;
     });
     return total;
   };
-
-  const participatingPlayers = players.filter(p => participatingPlayerIds.includes(p.id));
-  const currentWinner = participatingPlayers.find(p => p.id === selectedWinnerId);
 
   // --- Submit ---
 
@@ -175,7 +177,11 @@ export const RoundInputModal: React.FC<RoundInputModalProps> = ({
       
       let totalPot = 0;
       players.forEach(p => {
-        if (p.id === selectedWinnerId) return; 
+        if (p.id === selectedWinnerId) return;
+        if (!participatingPlayerIds.includes(p.id)) {
+          finalScores[p.id] = 0;
+          return;
+        }
 
         const loss = parseInt(loserPoints[p.id] || '0', 10);
         if (loss > 0) {
@@ -189,6 +195,10 @@ export const RoundInputModal: React.FC<RoundInputModalProps> = ({
 
     } else if (mode === 'FREE') {
       players.forEach(p => {
+        if (!participatingPlayerIds.includes(p.id)) {
+          finalScores[p.id] = 0;
+          return;
+        }
         const val = parseInt(freeInputs[p.id], 10);
         finalScores[p.id] = isNaN(val) ? 0 : val;
       });

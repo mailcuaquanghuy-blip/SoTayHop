@@ -39,17 +39,18 @@ export const MeetingKeyModal: React.FC<MeetingKeyModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      setMode(defaultMode);
+      setMode(activeGame ? defaultMode : 'ENTER');
       setError(null);
       setLoadedGame(null);
       setCopied(false);
-      setShareSuccess(false);
+      setShareSuccess(Boolean(activeGame?.meetingKey));
 
       if (activeGame) {
         setCurrentKey(activeGame.meetingKey || generateMeetingKey());
       }
     }
-  }, [isOpen, defaultMode, activeGame]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, defaultMode]);
 
   if (!isOpen) return null;
 
@@ -79,13 +80,19 @@ export const MeetingKeyModal: React.FC<MeetingKeyModalProps> = ({
   };
 
   // Handle Publish / Share Key to Cloud
-  const handlePublishKey = async () => {
+  const handlePublishKey = async (overrideKey?: string) => {
     if (!activeGame) return;
     setShareLoading(true);
     setError(null);
 
     try {
-      const savedKey = await publishMeetingKey(currentKey, activeGame, currentUser?.username);
+      const keyToUse = overrideKey || currentKey;
+      const gameToPublish: GameState = {
+        ...activeGame,
+        updatedAt: new Date().toISOString(),
+      };
+      const savedKey = await publishMeetingKey(keyToUse, gameToPublish, currentUser?.username);
+      setCurrentKey(savedKey);
       onUpdateActiveGameKey(savedKey);
       setShareSuccess(true);
     } catch (err: any) {
@@ -93,6 +100,12 @@ export const MeetingKeyModal: React.FC<MeetingKeyModalProps> = ({
     } finally {
       setShareLoading(false);
     }
+  };
+
+  const handleGenerateNewKey = () => {
+    const newKey = generateMeetingKey();
+    setCurrentKey(newKey);
+    setShareSuccess(false);
   };
 
   const handleCopyKey = () => {
@@ -267,6 +280,14 @@ export const MeetingKeyModal: React.FC<MeetingKeyModalProps> = ({
                   >
                     {copied ? <Check className="w-5 h-5 text-emerald-600" /> : <Copy className="w-5 h-5" />}
                   </button>
+                  <button
+                    type="button"
+                    onClick={handleGenerateNewKey}
+                    className="p-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl transition-colors"
+                    title="Tạo mã Key mới"
+                  >
+                    <RefreshCw className="w-5 h-5" />
+                  </button>
                 </div>
                 {copied && (
                   <p className="text-xs font-bold text-emerald-600 mt-1">Đã sao chép vào bộ nhớ tạm!</p>
@@ -274,13 +295,27 @@ export const MeetingKeyModal: React.FC<MeetingKeyModalProps> = ({
               </div>
 
               {shareSuccess ? (
-                <div className="p-3 bg-emerald-50 text-emerald-700 rounded-2xl text-xs font-bold border border-emerald-100 text-center">
-                  ✅ Cuộc họp đã được lưu lên đám mây với mã Key này! Bạn có thể nhập mã này trên bất kỳ máy nào để tiếp tục.
+                <div className="space-y-2">
+                  <div className="p-3 bg-emerald-50 text-emerald-700 rounded-2xl text-xs font-bold border border-emerald-100 text-center space-y-1">
+                    <p>✅ Đang tự động đồng bộ trực tiếp (Phiên {activeGame.rounds})!</p>
+                    <p className="text-[11px] font-semibold text-emerald-600">
+                      Mọi thay đổi cộng/sửa/xóa điểm đều tự động cập nhật lên Key này.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handlePublishKey()}
+                    disabled={shareLoading}
+                    className="w-full py-2.5 bg-sky-50 hover:bg-sky-100 text-sky-700 font-bold text-xs rounded-xl border border-sky-200 flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${shareLoading ? 'animate-spin' : ''}`} />
+                    <span>{shareLoading ? 'Đang đồng bộ...' : 'Đồng bộ lại ngay'}</span>
+                  </button>
                 </div>
               ) : (
                 <button
                   type="button"
-                  onClick={handlePublishKey}
+                  onClick={() => handlePublishKey()}
                   disabled={shareLoading}
                   className="w-full py-3.5 bg-sky-500 hover:bg-sky-600 text-white font-black text-sm rounded-2xl shadow-md flex items-center justify-center gap-2 transition-transform active:scale-95"
                 >
@@ -293,7 +328,7 @@ export const MeetingKeyModal: React.FC<MeetingKeyModalProps> = ({
                 <p>📌 <strong>Cách tiếp tục trên máy khác:</strong></p>
                 <p>1. Mở app Sổ Tay Họp trên điện thoại hoặc laptop khác.</p>
                 <p>2. Bấm nút <strong>"Nhập Key"</strong> trên màn hình chính.</p>
-                <p>3. Điền mã <strong>{currentKey}</strong> và bấm tiếp tục!</p>
+                <p>3. Điền mã <strong>{currentKey}</strong> và bấm tiếp tục — điểm sẽ tự đồng bộ 2 chiều!</p>
               </div>
             </div>
           )}
