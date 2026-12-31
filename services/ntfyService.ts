@@ -176,6 +176,12 @@ export async function sendNtfyMessage(payload: NtfySendPayload): Promise<void> {
   });
 
   if (!res.ok) {
+    if (res.status === 404 || res.status === 405) {
+      throw new Error(
+        'Máy chủ chưa có API gửi ntfy (/api/ntfy). Vui lòng deploy lại bản mới nhất lên Vercel (kèm thư mục api/ntfy.js).'
+      );
+    }
+
     let errText = `Không thể gửi thông báo (HTTP ${res.status}).`;
     try {
       const data = await res.json();

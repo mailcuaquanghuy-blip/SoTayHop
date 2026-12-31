@@ -183,7 +183,8 @@ const App: React.FC = () => {
       showToast({ type: 'sent', text: 'Đã báo kết quả về ntfy' }, 2800);
     } catch (err) {
       console.error('Failed to send ntfy notification:', err);
-      showToast({ type: 'error', text: 'Không gửi được ntfy' }, 4000);
+      const errMsg = err instanceof Error ? err.message : 'Không gửi được ntfy';
+      showToast({ type: 'error', text: errMsg }, 5000);
     }
   };
 
@@ -473,9 +474,9 @@ const App: React.FC = () => {
   const renderNtfyToast = () => {
     if (!ntfyToast) return null;
     return (
-      <div className="fixed top-20 left-1/2 -translate-x-1/2 z-40 pointer-events-none px-4">
+      <div className="fixed top-20 left-1/2 -translate-x-1/2 z-40 pointer-events-none px-4 w-full max-w-sm flex justify-center">
         <div
-          className={`px-3.5 py-2 rounded-full text-xs font-black shadow-lg flex items-center gap-1.5 border ${
+          className={`px-3.5 py-2 rounded-2xl text-xs font-black shadow-lg flex items-center gap-1.5 border text-center ${
             ntfyToast.type === 'sent'
               ? 'bg-emerald-600 text-white border-emerald-500'
               : ntfyToast.type === 'error'
@@ -483,9 +484,9 @@ const App: React.FC = () => {
               : 'bg-slate-800 text-white border-slate-700'
           }`}
         >
-          {ntfyToast.type === 'sending' && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-          {ntfyToast.type === 'sent' && <Check className="w-3.5 h-3.5 stroke-[3]" />}
-          {ntfyToast.type === 'error' && <AlertCircle className="w-3.5 h-3.5" />}
+          {ntfyToast.type === 'sending' && <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />}
+          {ntfyToast.type === 'sent' && <Check className="w-3.5 h-3.5 stroke-[3] shrink-0" />}
+          {ntfyToast.type === 'error' && <AlertCircle className="w-3.5 h-3.5 shrink-0" />}
           <span>{ntfyToast.text}</span>
         </div>
       </div>
